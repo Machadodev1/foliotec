@@ -150,7 +150,8 @@ export default function Estacion03TarjetasPage() {
     profile,
     activeReport,
     previousReport,
-    geminiApiKey,
+    aiConfig,
+    aiMeta,
     openAiKeyModal,
     upsertProfile,
     updateActiveReport,
@@ -418,10 +419,10 @@ export default function Estacion03TarjetasPage() {
     }
 
     try {
-      if (geminiApiKey && !isOffline) {
+      if (aiMeta.hasApiKey && !isOffline) {
         try {
           const result = await redactarAccionContractual({
-            apiKey: geminiApiKey,
+            aiConfig,
             obligacionLiteral: currentObligation.literal,
             notasCrudas: existingText,
             modo,
@@ -436,8 +437,8 @@ export default function Estacion03TarjetasPage() {
             type: "info",
             message:
               modo === "complementar"
-                ? "Tu borrador fue complementado respetando el texto que escribiste."
-                : `Redacción base generada (verbo principal: ${result.verbo_principal}).`,
+                ? `Tu borrador fue complementado con ${aiMeta.capsuleLabel} respetando el texto que escribiste.`
+                : `Redacción base generada con ${aiMeta.capsuleLabel} (verbo principal: ${result.verbo_principal}).`,
           });
           return;
         } catch (err) {
@@ -446,7 +447,7 @@ export default function Estacion03TarjetasPage() {
             message:
               err instanceof Error
                 ? err.message
-                : "No se pudo consultar Gemini 3.5 Flash Lite.",
+                : `No se pudo consultar ${aiMeta.providerName} (${aiMeta.modelLabel}).`,
           });
           return;
         }
@@ -695,13 +696,13 @@ export default function Estacion03TarjetasPage() {
         ? `Anexo ${currentObligation.order}`
         : `Anexo ${currentObligation.order}.${idx + 1}`;
 
-    if (geminiApiKey && !isOffline) {
+    if (aiMeta.hasApiKey && !isOffline) {
       setDescribingEvId(ev.id);
       setAiFeedback(null);
       try {
         const { data, mimeType } = await blobToBase64(ev.imageBlob);
         const result = await analizarEvidenciaVisual({
-          apiKey: geminiApiKey,
+          aiConfig,
           imageBase64: data,
           mimeType,
           obligacionLiteral: currentObligation.literal,
@@ -719,7 +720,7 @@ export default function Estacion03TarjetasPage() {
           message:
             err instanceof Error
               ? err.message
-              : "Error analizando evidencia con Gemini Vision.",
+              : `Error analizando evidencia con ${aiMeta.providerName}.`,
         });
         return;
       } finally {
@@ -942,18 +943,19 @@ export default function Estacion03TarjetasPage() {
                   </div>
                 </div>
 
-                {!geminiApiKey && (
+                {!aiMeta.hasApiKey && (
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-violet-200/70 bg-violet-50/60 px-3 py-2 text-[11px] text-violet-900">
                     <span>
-                      Modo manual activo. Conecta tu API Key gratuita para
-                      redacción inteligente con Gemini 2.5 Flash.
+                      Modo manual activo. Conecta Google AI Studio (gratis) o la
+                      API Key de tu proveedor favorito (OpenAI, Claude, Groq,
+                      DeepSeek...).
                     </span>
                     <button
                       type="button"
                       onClick={openAiKeyModal}
                       className="font-semibold text-[#7C3AED] hover:underline cursor-pointer"
                     >
-                      Configurar IA gratis
+                      Configurar IA
                     </button>
                   </div>
                 )}
@@ -1151,8 +1153,8 @@ export default function Estacion03TarjetasPage() {
                                   }
                                   className="h-9 w-9 shrink-0 rounded-xl bg-[#7C3AED] text-white hover:bg-[#6D28D9]"
                                   title={
-                                    geminiApiKey
-                                      ? "Analizar captura con Gemini 2.5 Flash"
+                                    aiMeta.hasApiKey
+                                      ? `Analizar soporte con ${aiMeta.providerName} (${aiMeta.modelLabel})`
                                       : "Autocompletar metadatos"
                                   }
                                 >

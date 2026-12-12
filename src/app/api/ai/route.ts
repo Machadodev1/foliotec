@@ -1,4 +1,11 @@
 import { NextResponse } from "next/server";
+import {
+  executeProtocolOnServer,
+  humanizeAiProviderError,
+  VisionUnsupportedError,
+  type UnifiedAiRequest,
+} from "@/lib/ai/gateway";
+import { resolveEffectiveProviderMeta } from "@/lib/ai/providers";
 
 export const runtime = "nodejs";
 
@@ -23,7 +30,12 @@ interface AuditPayload {
   };
 }
 
-type AiRequestBody = NormalizePayload | AuditPayload;
+interface ProviderGeneratePayload {
+  action: "provider-generate";
+  payload: UnifiedAiRequest;
+}
+
+type AiRequestBody = NormalizePayload | AuditPayload | ProviderGeneratePayload;
 
 function buildObligationComplement(obligationLiteral?: string): string {
   const cleanOb = (obligationLiteral ?? "").trim().replace(/\.$/, "");
@@ -172,6 +184,46 @@ export async function POST(request: Request) {
           s.emptyExecutedCount === 0,
         observations,
       });
+    }
+
+    if (body.action === "provider-generate") {
+      if (!body.payload?.config?.apiKey?.trim()) {
+        return NextResponse.json(
+          { error: "Falta la API Key del proveedor seleccionado." },
+          { status: 400 }
+        );
+      }
+      if (!body.payload?.config?.model?.trim()) {
+        return NextResponse.json(
+          { error: "Debes seleccionar o escribir un modelo de IA válido." },
+          { status: 400 }
+        );
+      }
+
+      const meta = resolveEffectiveProviderMeta(body.payload.config);
+      try {
+        const text = await executeProtocolOnServer(body.payload);
+        return NextResponse.json({ text });
+      } catch (err) {
+        if (err instanceof VisionUnsupportedError) {
+          return NextResponse.json(
+            {
+              error: `El modelo ${meta.modelLabel} no soporta análisis directo de imágenes.`,
+              visionUnsupported: true,
+            },
+            { status: 422 }
+          );
+        }
+        return NextResponse.json(
+          {
+            error: humanizeAiProviderError(
+              err,
+              `${meta.providerName} (${meta.modelLabel})`
+            ),
+          },
+          { status: 502 }
+        );
+      }
     }
 
     return NextResponse.json(

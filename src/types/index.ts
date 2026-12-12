@@ -160,6 +160,36 @@ export interface AnnexMapping {
   evidence: Evidence;
 }
 
+export type AiProviderId =
+  | "google"
+  | "openai"
+  | "anthropic"
+  | "groq"
+  | "deepseek"
+  | "openrouter"
+  | "mistral"
+  | "custom";
+
+export type AiProtocol = "google" | "openai-compatible" | "anthropic";
+
+export interface AiProviderConfig {
+  providerId: AiProviderId;
+  /** Identificador exacto del modelo seleccionado o escrito manualmente. */
+  model: string;
+  /** API Key activa del proveedor seleccionado (almacenada solo en IndexedDB local). */
+  apiKey: string | null;
+  /** Nombre personalizado escrito por el usuario cuando providerId === "custom". */
+  customProviderName?: string;
+  /** Endpoint base personalizado (ej. "https://api.x.ai/v1") para proveedores OpenAI-compatible/custom. */
+  baseUrl?: string;
+  /** Protocolo API cuando se usa un proveedor personalizado (por defecto "openai-compatible"). */
+  protocol?: AiProtocol;
+  /** Diccionario local de llaves recordadas por proveedor para alternar sin volver a pegarlas. */
+  savedKeys?: Partial<Record<AiProviderId, string>>;
+  /** Diccionario local del último modelo elegido por proveedor. */
+  savedModels?: Partial<Record<AiProviderId, string>>;
+}
+
 export interface GeminiActionResult {
   accion_redactada: string;
   verbo_principal: string;

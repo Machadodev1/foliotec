@@ -67,7 +67,8 @@ export default function Estacion04VistaPreviaPage() {
   const {
     profile,
     activeReport,
-    geminiApiKey,
+    aiConfig,
+    aiMeta,
     openAiKeyModal,
     saveExportedDocxBlob,
     isLoading,
@@ -161,10 +162,10 @@ export default function Estacion04VistaPreviaPage() {
     setIsAuditing(true);
     setExportFeedback(null);
     try {
-      if (geminiApiKey && !isOffline) {
+      if (aiMeta.hasApiKey && !isOffline) {
         try {
           const result = await auditarInformeAntesDeExportar({
-            apiKey: geminiApiKey,
+            aiConfig,
             profile,
             report: activeReport,
           });
@@ -182,7 +183,7 @@ export default function Estacion04VistaPreviaPage() {
             message:
               err instanceof Error
                 ? err.message
-                : "No se pudo ejecutar la auditoría con Gemini 2.5 Flash.",
+                : `No se pudo ejecutar la auditoría con ${aiMeta.providerName} (${aiMeta.modelLabel}).`,
           });
         }
       }
@@ -612,9 +613,12 @@ export default function Estacion04VistaPreviaPage() {
             </div>
           )}
 
-          {!geminiApiKey && (
+          {!aiMeta.hasApiKey && (
             <div className="flex items-center justify-between gap-2 rounded-xl border border-violet-200/70 bg-violet-50/60 px-3 py-2 text-[11px] text-violet-900">
-              <span>Auditoría semántica Gemini 2.5 opcional.</span>
+              <span>
+                Auditoría semántica con IA opcional (Google gratis u otros
+                proveedores).
+              </span>
               <button
                 type="button"
                 onClick={openAiKeyModal}

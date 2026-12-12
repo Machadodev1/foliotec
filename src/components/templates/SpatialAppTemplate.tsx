@@ -15,6 +15,7 @@ export interface SpatialAppTemplateProps {
   currentStep?: WizardStep | null;
   centerContent?: boolean;
   hasGeminiKey?: boolean;
+  activeAiLabel?: string;
   onOpenAiConfig?: () => void;
   children: React.ReactNode;
 }
@@ -27,6 +28,7 @@ export function SpatialAppTemplate({
   currentStep = null,
   centerContent = false,
   hasGeminiKey = false,
+  activeAiLabel,
   onOpenAiConfig,
   children,
 }: SpatialAppTemplateProps) {
@@ -60,6 +62,7 @@ export function SpatialAppTemplate({
         contractLabel={contractLabel}
         signatureUrl={signatureUrl}
         hasGeminiKey={hasGeminiKey}
+        activeAiLabel={activeAiLabel}
         onOpenAiConfig={onOpenAiConfig}
       />
 

@@ -40,9 +40,10 @@ export default function HomePage() {
   const {
     profile,
     reports,
-    geminiApiKey,
+    aiConfig,
+    aiMeta,
     isLoading,
-    saveGeminiKey,
+    saveAiConfig,
     cloneReport,
   } = useIndexedDB();
   const signatureUrl = useBlobUrl(profile?.signatureBlob);
@@ -116,7 +117,8 @@ export default function HomePage() {
         contractorName={displayName}
         contractLabel={displayContract}
         signatureUrl={signatureUrl}
-        hasGeminiKey={Boolean(geminiApiKey)}
+        hasGeminiKey={aiMeta.hasApiKey}
+        activeAiLabel={aiMeta.capsuleLabel}
         onOpenAiConfig={() => setAiModalOpen(true)}
       >
         <div className="grid items-center gap-10 lg:grid-cols-12">
@@ -255,8 +257,8 @@ export default function HomePage() {
       <ApiKeyModal
         open={aiModalOpen}
         onOpenChange={setAiModalOpen}
-        currentApiKey={geminiApiKey}
-        onSaveApiKey={saveGeminiKey}
+        aiConfig={aiConfig}
+        onSaveAiConfig={saveAiConfig}
       />
     </>
   );

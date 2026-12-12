@@ -3,7 +3,13 @@
 import * as React from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { buildEmptyReport, useIndexedDB } from "@/hooks/use-indexed-db";
-import type { MonthlyReport, UserProfile, WizardStep } from "@/types";
+import type { EffectiveAiProviderMeta } from "@/lib/ai/providers";
+import type {
+  AiProviderConfig,
+  MonthlyReport,
+  UserProfile,
+  WizardStep,
+} from "@/types";
 
 const ACTIVE_REPORT_STORAGE_KEY = "foliotec_active_report_id";
 
@@ -14,6 +20,8 @@ interface WizardContextValue {
   reports: MonthlyReport[];
   activeReport: MonthlyReport | null;
   previousReport: MonthlyReport | null;
+  aiConfig: AiProviderConfig;
+  aiMeta: EffectiveAiProviderMeta;
   geminiApiKey: string | null;
   aiModalOpen: boolean;
   setAiModalOpen: (open: boolean) => void;
@@ -26,6 +34,7 @@ interface WizardContextValue {
   upsertProfile: (
     data: Omit<UserProfile, "id" | "updatedAt">
   ) => Promise<UserProfile>;
+  saveAiConfig: (config: AiProviderConfig | null) => Promise<AiProviderConfig>;
   saveGeminiApiKey: (apiKey: string | null) => Promise<string | null>;
   updateActiveReport: (
     updater:
@@ -53,9 +62,12 @@ export function WizardProvider({ children }: { children: React.ReactNode }) {
   const {
     profile,
     reports,
+    aiConfig,
+    aiMeta,
     geminiApiKey,
     isLoading,
     upsertProfile: dbUpsertProfile,
+    saveAiConfig: dbSaveAiConfig,
     saveGeminiKey,
     saveReport,
     saveDocxBlob,
@@ -147,6 +159,20 @@ export function WizardProvider({ children }: { children: React.ReactNode }) {
       }
     },
     [dbUpsertProfile]
+  );
+
+  const saveAiConfig = React.useCallback(
+    async (config: AiProviderConfig | null) => {
+      setIsSaving(true);
+      try {
+        const saved = await dbSaveAiConfig(config);
+        setLastSavedAt(new Date().toISOString());
+        return saved;
+      } finally {
+        setIsSaving(false);
+      }
+    },
+    [dbSaveAiConfig]
   );
 
   const saveGeminiApiKey = React.useCallback(
@@ -302,6 +328,8 @@ export function WizardProvider({ children }: { children: React.ReactNode }) {
       reports,
       activeReport,
       previousReport,
+      aiConfig,
+      aiMeta,
       geminiApiKey,
       aiModalOpen,
       setAiModalOpen,
@@ -312,6 +340,7 @@ export function WizardProvider({ children }: { children: React.ReactNode }) {
       stepCompletion,
       progressPercent,
       upsertProfile,
+      saveAiConfig,
       saveGeminiApiKey,
       updateActiveReport,
       saveExportedDocxBlob,
@@ -326,6 +355,8 @@ export function WizardProvider({ children }: { children: React.ReactNode }) {
       reports,
       activeReport,
       previousReport,
+      aiConfig,
+      aiMeta,
       geminiApiKey,
       aiModalOpen,
       openAiKeyModal,
@@ -335,6 +366,7 @@ export function WizardProvider({ children }: { children: React.ReactNode }) {
       stepCompletion,
       progressPercent,
       upsertProfile,
+      saveAiConfig,
       saveGeminiApiKey,
       updateActiveReport,
       saveExportedDocxBlob,

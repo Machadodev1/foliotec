@@ -1,20 +1,29 @@
 "use client";
 
-import { useCallback } from "react";
+import { useCallback, useMemo } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import {
   db,
   PRIMARY_PROFILE_ID,
   GEMINI_SETTING_ID,
+  AI_PROVIDER_SETTING_ID,
+  parseStoredAiConfigJson,
   savePrimaryProfile,
   updateGeminiApiKey,
+  updateAiProviderConfig,
   saveReport as dbSaveReport,
   saveReportDocxBlob as dbSaveReportDocxBlob,
   deleteReport as dbDeleteReport,
   getPreviousMonthReport,
   buildClonedReportForNextPeriod,
 } from "@/lib/db";
-import type { MonthlyReport, ObligationResponse, UserProfile } from "@/types";
+import { resolveEffectiveProviderMeta } from "@/lib/ai/providers";
+import type {
+  AiProviderConfig,
+  MonthlyReport,
+  ObligationResponse,
+  UserProfile,
+} from "@/types";
 
 export function buildEmptyReport(
   profile?: UserProfile,
@@ -127,13 +136,39 @@ export function useIndexedDB() {
     undefined
   );
 
+  const aiConfigSetting = useLiveQuery(
+    async () => {
+      try {
+        return (await db.settings.get(AI_PROVIDER_SETTING_ID)) ?? null;
+      } catch {
+        return null;
+      }
+    },
+    [],
+    undefined
+  );
+
   const isLoading =
     profile === undefined ||
     reports === undefined ||
-    geminiSetting === undefined;
+    geminiSetting === undefined ||
+    aiConfigSetting === undefined;
 
-  const geminiApiKey =
+  const legacyGeminiKey =
     (geminiSetting?.value?.trim() || profile?.geminiApiKey?.trim()) ?? null;
+
+  const aiConfig = useMemo(
+    () => parseStoredAiConfigJson(aiConfigSetting?.value, legacyGeminiKey),
+    [aiConfigSetting?.value, legacyGeminiKey]
+  );
+
+  const aiMeta = useMemo(
+    () => resolveEffectiveProviderMeta(aiConfig),
+    [aiConfig]
+  );
+
+  // Retrocompatibilidad: devuelve la API key activa del proveedor seleccionado
+  const geminiApiKey = aiConfig.apiKey;
 
   const upsertProfile = useCallback(
     async (data: Omit<UserProfile, "id" | "updatedAt">) => {
@@ -145,6 +180,13 @@ export function useIndexedDB() {
   const saveGeminiKey = useCallback(async (apiKey: string | null) => {
     return updateGeminiApiKey(apiKey);
   }, []);
+
+  const saveAiConfig = useCallback(
+    async (nextConfig: AiProviderConfig | null) => {
+      return updateAiProviderConfig(nextConfig);
+    },
+    []
+  );
 
   const saveReport = useCallback(async (report: MonthlyReport) => {
     return dbSaveReport(report);
@@ -186,9 +228,12 @@ export function useIndexedDB() {
   return {
     profile: profile ?? null,
     reports: reports ?? [],
+    aiConfig,
+    aiMeta,
     geminiApiKey,
     isLoading,
     upsertProfile,
+    saveAiConfig,
     saveGeminiKey,
     saveReport,
     saveDocxBlob,

@@ -1,5 +1,10 @@
 import Dexie, { type EntityTable } from "dexie";
+import {
+  DEFAULT_AI_PROVIDER_CONFIG,
+  normalizeAiProviderConfig,
+} from "@/lib/ai/providers";
 import type {
+  AiProviderConfig,
   MonthlyReport,
   ObligationResponse,
   UserProfile,
@@ -7,6 +12,7 @@ import type {
 
 export const PRIMARY_PROFILE_ID = "primary-contractor-profile";
 export const GEMINI_SETTING_ID = "gemini-api-key";
+export const AI_PROVIDER_SETTING_ID = "ai-provider-config";
 
 export interface LocalSettingRecord {
   id: string;
@@ -86,29 +92,144 @@ export async function getGeminiApiKey(): Promise<string | null> {
   return fromProfile || null;
 }
 
-export async function updateGeminiApiKey(
-  apiKey: string | null
-): Promise<string | null> {
-  const normalized = apiKey?.trim() ? apiKey.trim() : null;
+export function parseStoredAiConfigJson(
+  rawJson: string | null | undefined,
+  legacyGeminiKey?: string | null
+): AiProviderConfig {
+  if (!rawJson?.trim()) {
+    return normalizeAiProviderConfig(null, legacyGeminiKey);
+  }
+  try {
+    const parsed = JSON.parse(rawJson) as Partial<AiProviderConfig>;
+    return normalizeAiProviderConfig(parsed, legacyGeminiKey);
+  } catch {
+    return normalizeAiProviderConfig(null, legacyGeminiKey);
+  }
+}
+
+export async function getAiProviderConfig(): Promise<AiProviderConfig> {
+  const legacyKey = await getGeminiApiKey();
+  try {
+    const record = await db.settings.get(AI_PROVIDER_SETTING_ID);
+    return parseStoredAiConfigJson(record?.value, legacyKey);
+  } catch {
+    return normalizeAiProviderConfig(null, legacyKey);
+  }
+}
+
+export async function updateAiProviderConfig(
+  nextConfig: AiProviderConfig | null
+): Promise<AiProviderConfig> {
   const now = new Date().toISOString();
 
-  await db.settings.put({
-    id: GEMINI_SETTING_ID,
-    value: normalized,
-    updatedAt: now,
+  if (!nextConfig) {
+    const reset: AiProviderConfig = {
+      ...DEFAULT_AI_PROVIDER_CONFIG,
+      savedKeys: {},
+      savedModels: { ...DEFAULT_AI_PROVIDER_CONFIG.savedModels },
+    };
+    await Promise.all([
+      db.settings.put({
+        id: AI_PROVIDER_SETTING_ID,
+        value: JSON.stringify(reset),
+        updatedAt: now,
+      }),
+      db.settings.put({
+        id: GEMINI_SETTING_ID,
+        value: null,
+        updatedAt: now,
+      }),
+    ]);
+
+    const existingProfile = await db.profiles.get(PRIMARY_PROFILE_ID);
+    if (existingProfile) {
+      await db.profiles.put({
+        ...existingProfile,
+        geminiApiKey: null,
+        updatedAt: now,
+      });
+    }
+    void requestPersistentStorage();
+    return reset;
+  }
+
+  // Respetar eliminación explícita cuando nextConfig.apiKey === null
+  const cleanDirectKey =
+    typeof nextConfig.apiKey === "string" && nextConfig.apiKey.trim()
+      ? nextConfig.apiKey.trim()
+      : null;
+
+  const mergedSavedKeys = { ...(nextConfig.savedKeys ?? {}) };
+  if (cleanDirectKey) {
+    mergedSavedKeys[nextConfig.providerId] = cleanDirectKey;
+  } else {
+    delete mergedSavedKeys[nextConfig.providerId];
+  }
+
+  const normalized = normalizeAiProviderConfig({
+    ...nextConfig,
+    apiKey: cleanDirectKey,
+    savedKeys: mergedSavedKeys,
   });
+
+  if (!cleanDirectKey) {
+    normalized.apiKey = null;
+    if (normalized.savedKeys) {
+      delete normalized.savedKeys[normalized.providerId];
+    }
+  }
+
+  const googleKey =
+    (normalized.providerId === "google"
+      ? normalized.apiKey
+      : normalized.savedKeys?.google) ?? null;
+
+  await Promise.all([
+    db.settings.put({
+      id: AI_PROVIDER_SETTING_ID,
+      value: JSON.stringify(normalized),
+      updatedAt: now,
+    }),
+    db.settings.put({
+      id: GEMINI_SETTING_ID,
+      value: googleKey,
+      updatedAt: now,
+    }),
+  ]);
 
   const existingProfile = await db.profiles.get(PRIMARY_PROFILE_ID);
   if (existingProfile) {
     await db.profiles.put({
       ...existingProfile,
-      geminiApiKey: normalized,
+      geminiApiKey: googleKey,
       updatedAt: now,
     });
   }
 
   void requestPersistentStorage();
   return normalized;
+}
+
+export async function updateGeminiApiKey(
+  apiKey: string | null
+): Promise<string | null> {
+  const normalizedKey = apiKey?.trim() ? apiKey.trim() : null;
+  const current = await getAiProviderConfig();
+  const nextSavedKeys = { ...(current.savedKeys ?? {}) };
+  if (normalizedKey) {
+    nextSavedKeys.google = normalizedKey;
+  } else {
+    delete nextSavedKeys.google;
+  }
+
+  await updateAiProviderConfig({
+    ...current,
+    providerId: "google",
+    model: current.savedModels?.google || DEFAULT_AI_PROVIDER_CONFIG.model,
+    apiKey: normalizedKey,
+    savedKeys: nextSavedKeys,
+  });
+  return normalizedKey;
 }
 
 export async function savePrimaryProfile(

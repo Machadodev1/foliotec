@@ -1,6 +1,16 @@
-import { GoogleGenAI, Type, type Schema } from "@google/genai";
+import { Type, type Schema } from "@google/genai";
 import { buildAnnexMappings } from "@/features/report/docx-generator";
+import {
+  executeUnifiedAiRequest,
+  VisionUnsupportedError,
+} from "@/lib/ai/gateway";
+import {
+  DEFAULT_GEMINI_MODEL,
+  normalizeAiProviderConfig,
+  resolveEffectiveProviderMeta,
+} from "@/lib/ai/providers";
 import type {
+  AiProviderConfig,
   AuditHallazgo,
   GeminiActionResult,
   GeminiAuditResult,
@@ -11,83 +21,193 @@ import type {
   UserProfile,
 } from "@/types";
 
-export const GEMINI_MODEL = "gemini-3.5-flash-lite";
+export const GEMINI_MODEL = DEFAULT_GEMINI_MODEL;
 
-function createClient(apiKey: string): GoogleGenAI {
-  const cleanKey = apiKey.trim();
-  if (!cleanKey) {
-    throw new Error("Debes configurar una API Key de Google AI Studio.");
+function resolveInputAiConfig(input: {
+  aiConfig?: AiProviderConfig | null;
+  apiKey?: string | null;
+}): AiProviderConfig {
+  if (input.aiConfig) {
+    const normalized = normalizeAiProviderConfig(
+      input.aiConfig,
+      input.apiKey ?? undefined
+    );
+    if (!normalized.apiKey?.trim()) {
+      throw new Error(
+        "Debes configurar una API Key activa para el proveedor de IA seleccionado."
+      );
+    }
+    return normalized;
   }
-  return new GoogleGenAI({ apiKey: cleanKey });
+
+  const cleanKey = input.apiKey?.trim();
+  if (!cleanKey) {
+    throw new Error("Debes configurar una API Key de IA.");
+  }
+
+  return normalizeAiProviderConfig({
+    providerId: "google",
+    model: GEMINI_MODEL,
+    apiKey: cleanKey,
+  });
 }
 
-function parseJsonResponse<T>(rawText: string | undefined, fallbackMsg: string): T {
+function extractBalancedJsonObject(text: string): string | null {
+  const start = text.indexOf("{");
+  if (start === -1) return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      depth++;
+    } else if (ch === "}") {
+      depth--;
+      if (depth === 0) {
+        return text.slice(start, i + 1);
+      }
+    }
+  }
+  return null;
+}
+
+function parseJsonResponse<T>(
+  rawText: string | undefined,
+  fallbackMsg: string
+): T {
   if (!rawText) {
     throw new Error(fallbackMsg);
   }
-  const cleaned = rawText
+
+  const withoutThink = rawText
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .trim();
+
+  const cleaned = withoutThink
     .replace(/^```json\s*/i, "")
     .replace(/^```\s*/i, "")
     .replace(/\s*```$/i, "")
     .trim();
+
   try {
     return JSON.parse(cleaned) as T;
   } catch {
+    const extracted = extractBalancedJsonObject(cleaned);
+    if (extracted) {
+      try {
+        return JSON.parse(extracted) as T;
+      } catch {
+        // Fall through to fallback error
+      }
+    }
     throw new Error(fallbackMsg);
   }
 }
 
-function humanizeGeminiError(err: unknown): string {
-  const msg = err instanceof Error ? err.message : String(err);
-  if (/API_KEY_INVALID|API key not valid|401|403/i.test(msg)) {
-    return "La API Key ingresada no es válida o no tiene permisos en Google AI Studio.";
-  }
-  if (/429|RESOURCE_EXHAUSTED|quota/i.test(msg)) {
-    return "Se alcanzó temporalmente el límite gratuito de solicitudes en Google AI Studio. Intenta en unos segundos.";
-  }
-  if (/fetch|network|Failed to fetch/i.test(msg)) {
-    return "No hay conexión estable con Google AI Studio. Puedes continuar editando manualmente.";
-  }
-  return msg || "Error al comunicarse con Gemini AI.";
-}
-
 /**
- * Valida la API Key con un ping mínimo a gemini-2.5-flash.
+ * Valida cualquier proveedor, modelo y API Key con un ping real de inferencia.
  */
-export async function validateGeminiApiKey(
-  apiKey: string
+export async function validateAiProviderConfig(
+  config: AiProviderConfig
 ): Promise<{ valid: boolean; error?: string }> {
-  const cleanKey = apiKey.trim();
-  if (cleanKey.length < 15) {
+  const normalized = normalizeAiProviderConfig(config);
+  const cleanKey = normalized.apiKey?.trim() ?? "";
+  const isLocalEndpoint = Boolean(
+    normalized.baseUrl &&
+      /^http:\/\/(localhost|127\.0\.0\.1)\b/i.test(normalized.baseUrl.trim())
+  );
+
+  if (!cleanKey || (!isLocalEndpoint && cleanKey.length < 8)) {
     return {
       valid: false,
-      error: "La API Key parece incompleta. Verifica que la copiaste completa.",
+      error:
+        "La API Key parece incompleta. Verifica que la copiaste completa.",
     };
   }
 
-  try {
-    const ai = createClient(cleanKey);
-    const response = await ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents: "Responde únicamente con la palabra OK.",
-      config: {
-        temperature: 0,
-        maxOutputTokens: 16,
-      },
-    });
-    if (!response.text?.trim()) {
+  if (!normalized.model.trim()) {
+    return {
+      valid: false,
+      error: "Debes seleccionar o escribir el identificador del modelo.",
+    };
+  }
+
+  if (normalized.providerId === "custom") {
+    if (!normalized.customProviderName?.trim()) {
       return {
         valid: false,
-        error: "Gemini no devolvió respuesta durante la verificación.",
+        error: "Escribe el nombre del proveedor personalizado (ej. xAI, Together, Azure).",
       };
     }
+    if (
+      normalized.protocol !== "google" &&
+      !normalized.baseUrl?.trim()
+    ) {
+      return {
+        valid: false,
+        error:
+          "Ingresa la URL base del API del proveedor (ej. https://api.x.ai/v1).",
+      };
+    }
+  }
+
+  const meta = resolveEffectiveProviderMeta(normalized);
+
+  try {
+    const text = await executeUnifiedAiRequest({
+      config: normalized,
+      userText: "Responde únicamente con la palabra OK.",
+      temperature: 0,
+      maxOutputTokens: 32,
+      expectJson: false,
+    });
+
+    if (!text.trim()) {
+      return {
+        valid: false,
+        error: `${meta.providerName} no devolvió respuesta durante la verificación.`,
+      };
+    }
+
     return { valid: true };
   } catch (err) {
     return {
       valid: false,
-      error: humanizeGeminiError(err),
+      error:
+        err instanceof Error
+          ? err.message
+          : `No se pudo verificar la conexión con ${meta.providerName}.`,
     };
   }
+}
+
+/**
+ * Retrocompatibilidad para validación directa de llave Google AI Studio.
+ */
+export async function validateGeminiApiKey(
+  apiKey: string,
+  model: string = GEMINI_MODEL
+): Promise<{ valid: boolean; error?: string }> {
+  return validateAiProviderConfig({
+    providerId: "google",
+    model,
+    apiKey,
+  });
 }
 
 export async function blobToBase64(
@@ -124,8 +244,14 @@ const REDACTAR_ACCION_SCHEMA: Schema = {
   required: ["accion_redactada", "verbo_principal"],
 };
 
+const REDACTAR_ACCION_JSON_HINT = `{
+  "accion_redactada": "Texto final redactado en estilo técnico institucional SENA ('Se desarrolló...', 'Se ejecutó...')",
+  "verbo_principal": "Verbo principal en pretérito (ej. 'desarrolló', 'ejecutó')"
+}`;
+
 export interface RedactarAccionInput {
-  apiKey: string;
+  apiKey?: string;
+  aiConfig?: AiProviderConfig | null;
   obligacionLiteral: string;
   notasCrudas: string;
   modo?: "complementar" | "generar";
@@ -140,78 +266,73 @@ export interface RedactarAccionInput {
 export async function redactarAccionContractual(
   input: RedactarAccionInput
 ): Promise<GeminiActionResult> {
-  try {
-    const ai = createClient(input.apiKey);
-    const cleanDraft = input.notasCrudas.trim();
-    const modo: "complementar" | "generar" =
-      input.modo ?? (cleanDraft.length > 0 ? "complementar" : "generar");
+  const config = resolveInputAiConfig(input);
+  const cleanDraft = input.notasCrudas.trim();
+  const modo: "complementar" | "generar" =
+    input.modo ?? (cleanDraft.length > 0 ? "complementar" : "generar");
 
-    const promptParts = [
-      `MODO DE OPERACIÓN: ${modo.toUpperCase()}`,
-      `OBLIGACIÓN CONTRACTUAL LITERAL (CONTEXTO TÉCNICO):\n"${input.obligacionLiteral}"`,
-    ];
+  const promptParts = [
+    `MODO DE OPERACIÓN: ${modo.toUpperCase()}`,
+    `OBLIGACIÓN CONTRACTUAL LITERAL (CONTEXTO TÉCNICO):\n"${input.obligacionLiteral}"`,
+  ];
 
-    if (modo === "complementar") {
-      promptParts.push(
-        `TEXTO QUE EL CONTRATISTA YA EMPEZÓ A ESCRIBIR (BASE OBLIGATORIA A CONSERVAR Y COMPLEMENTAR, NO REEMPLAZAR AL 100%):\n"${cleanDraft}"`
-      );
-    } else {
-      promptParts.push(
-        "CAMPO DE ACCIONES VACÍO: Genera una redacción base técnica y concreta alineada con la obligación contractual."
-      );
-    }
-
-    if (input.referenciaMesAnterior?.trim()) {
-      promptParts.push(
-        `REFERENCIA DE ESTILO DEL MES ANTERIOR (SOLO TONO, NO COPIAR DATOS QUE CONTRADIGAN EL BORRADOR ACTUAL):\n"${input.referenciaMesAnterior.trim()}"`
-      );
-    }
-
-    const systemRules =
-      modo === "complementar"
-        ? [
-            "Eres un co-redactor técnico senior de informes de ejecución contractual del SENA (formato GCCON-F-087 V3).",
-            "El contratista YA empezó a escribir en 'Acciones Realizadas'. Tu tarea es COMPLEMENTAR su texto, NUNCA reemplazarlo al 100% ni descartar lo que escribió.",
-            "Reglas estrictas para COMPLEMENTAR:",
-            "1. CONSERVA la estructura, frases, ideas, repositorios, herramientas, tickets y cifras exactas que el contratista ya escribió.",
-            "2. Si dejó una oración inconclusa o una idea corta, continúala desde donde quedó y complétala conectándola con el alcance técnico o resultado esperado en la obligación contractual.",
-            "3. Si escribió varias líneas o viñetas, respeta cada punto existente y complétalos o añade el cierre técnico faltante según la obligación, sin borrar sus aportes.",
-            "4. Solo pule ortografía mínima o ajusta verbos informales (ej. 'hice X' -> 'Se desarrolló X' / 'Se ejecutó X') manteniendo intacto el contenido que escribió el usuario.",
-            "5. Usa voz impersonal institucional en pasado ('Se desarrolló...', 'Se actualizó...', 'Se ejecutó...', 'Se atendieron...', 'Se participó...', 'Se aplicaron...').",
-            "6. NO inventes porcentajes, números de commits ni métricas que el usuario no haya escrito. Sé directo, técnico y sin relleno.",
-          ]
-        : [
-            "Eres un redactor técnico senior de informes de ejecución contractual del SENA (formato GCCON-F-087 V3).",
-            "El campo de acciones está vacío. Genera una redacción ejecutiva, precisa y técnica siguiendo este estilo:",
-            "- 'Se desarrolló la arquitectura base de servicios del módulo asignado, logrando la integración de los endpoints principales y validación de pruebas unitarias.'",
-            "- 'Se actualizó la especificación OpenAPI y documentación técnica de los servicios REST implementados, validando esquemas de petición y respuesta en ambiente de pruebas.'",
-            "Reglas estrictas para GENERAR:",
-            "1. Usa voz impersonal institucional en tiempo pasado ('Se desarrolló...', 'Se actualizó...', 'Se ejecutó...', 'Se atendieron...', 'Se participó...', 'Se aplicaron...').",
-            "2. Sé directo, técnico y concreto (1 a 2 oraciones densas). Cero relleno y PROHIBIDO inventar métricas numéricas específicas.",
-          ];
-
-    const response = await ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents: promptParts.join("\n\n"),
-      config: {
-        temperature: 0.3,
-        responseMimeType: "application/json",
-        responseSchema: REDACTAR_ACCION_SCHEMA,
-        systemInstruction: systemRules.join("\n"),
-      },
-    });
-
-    const parsed = parseJsonResponse<GeminiActionResult>(
-      response.text,
-      "No se pudo interpretar la respuesta JSON del Agente de Redacción."
+  if (modo === "complementar") {
+    promptParts.push(
+      `TEXTO QUE EL CONTRATISTA YA EMPEZÓ A ESCRIBIR (BASE OBLIGATORIA A CONSERVAR Y COMPLEMENTAR, NO REEMPLAZAR AL 100%):\n"${cleanDraft}"`
     );
-    return {
-      accion_redactada: parsed.accion_redactada?.trim() || cleanDraft,
-      verbo_principal: parsed.verbo_principal?.trim() || "ejecutó",
-    };
-  } catch (err) {
-    throw new Error(humanizeGeminiError(err));
+  } else {
+    promptParts.push(
+      "CAMPO DE ACCIONES VACÍO: Genera una redacción base técnica y concreta alineada con la obligación contractual."
+    );
   }
+
+  if (input.referenciaMesAnterior?.trim()) {
+    promptParts.push(
+      `REFERENCIA DE ESTILO DEL MES ANTERIOR (SOLO TONO, NO COPIAR DATOS QUE CONTRADIGAN EL BORRADOR ACTUAL):\n"${input.referenciaMesAnterior.trim()}"`
+    );
+  }
+
+  const systemRules =
+    modo === "complementar"
+      ? [
+          "Eres un co-redactor técnico senior de informes de ejecución contractual del SENA (formato GCCON-F-087 V3).",
+          "El contratista YA empezó a escribir en 'Acciones Realizadas'. Tu tarea es COMPLEMENTAR su texto, NUNCA reemplazarlo al 100% ni descartar lo que escribió.",
+          "Reglas estrictas para COMPLEMENTAR:",
+          "1. CONSERVA la estructura, frases, ideas, repositorios, herramientas, tickets y cifras exactas que el contratista ya escribió.",
+          "2. Si dejó una oración inconclusa o una idea corta, continúala desde donde quedó y complétala conectándola con el alcance técnico o resultado esperado en la obligación contractual.",
+          "3. Si escribió varias líneas o viñetas, respeta cada punto existente y complétalos o añade el cierre técnico faltante según la obligación, sin borrar sus aportes.",
+          "4. Solo pule ortografía mínima o ajusta verbos informales (ej. 'hice X' -> 'Se desarrolló X' / 'Se ejecutó X') manteniendo intacto el contenido que escribió el usuario.",
+          "5. Usa voz impersonal institucional en pasado ('Se desarrolló...', 'Se actualizó...', 'Se ejecutó...', 'Se atendieron...', 'Se participó...', 'Se aplicaron...').",
+          "6. NO inventes porcentajes, números de commits ni métricas que el usuario no haya escrito. Sé directo, técnico y sin relleno.",
+        ]
+      : [
+          "Eres un redactor técnico senior de informes de ejecución contractual del SENA (formato GCCON-F-087 V3).",
+          "El campo de acciones está vacío. Genera una redacción ejecutiva, precisa y técnica siguiendo este estilo:",
+          "- 'Se desarrolló la arquitectura base de servicios del módulo asignado, logrando la integración de los endpoints principales y validación de pruebas unitarias.'",
+          "- 'Se actualizó la especificación OpenAPI y documentación técnica de los servicios REST implementados, validando esquemas de petición y respuesta en ambiente de pruebas.'",
+          "Reglas estrictas para GENERAR:",
+          "1. Usa voz impersonal institucional en tiempo pasado ('Se desarrolló...', 'Se actualizó...', 'Se ejecutó...', 'Se atendieron...', 'Se participó...', 'Se aplicaron...').",
+          "2. Sé directo, técnico y concreto (1 a 2 oraciones densas). Cero relleno y PROHIBIDO inventar métricas numéricas específicas.",
+        ];
+
+  const rawText = await executeUnifiedAiRequest({
+    config,
+    userText: promptParts.join("\n\n"),
+    systemInstruction: systemRules.join("\n"),
+    temperature: 0.3,
+    expectJson: true,
+    geminiSchema: REDACTAR_ACCION_SCHEMA,
+    jsonSchemaInstruction: REDACTAR_ACCION_JSON_HINT,
+  });
+
+  const parsed = parseJsonResponse<GeminiActionResult>(
+    rawText,
+    "No se pudo interpretar la respuesta JSON del Agente de Redacción."
+  );
+  return {
+    accion_redactada: parsed.accion_redactada?.trim() || cleanDraft,
+    verbo_principal: parsed.verbo_principal?.trim() || "ejecutó",
+  };
 }
 
 const ANALIZAR_EVIDENCIA_SCHEMA: Schema = {
@@ -231,8 +352,14 @@ const ANALIZAR_EVIDENCIA_SCHEMA: Schema = {
   required: ["etiqueta_tabla", "pie_de_foto"],
 };
 
+const ANALIZAR_EVIDENCIA_JSON_HINT = `{
+  "etiqueta_tabla": "Etiqueta corta terminada en punto (máximo 75 caracteres)",
+  "pie_de_foto": "Pie de foto descriptivo e institucional (1 a 2 oraciones)"
+}`;
+
 export interface AnalizarEvidenciaInput {
-  apiKey: string;
+  apiKey?: string;
+  aiConfig?: AiProviderConfig | null;
   imageBase64: string;
   mimeType: string;
   obligacionLiteral: string;
@@ -243,59 +370,88 @@ export interface AnalizarEvidenciaInput {
 /**
  * Agente 2 (temperature: 0.2): Analiza una imagen ya anonimizada/difuminada
  * y genera la etiqueta corta para tabla y el pie de foto del Anexo X.Y.
+ * Si el proveedor/modelo elegido es solo de texto (ej. DeepSeek V3 o Llama 3.3 70B),
+ * degrada con elegancia generando los metadatos formales a partir del contexto contractual.
  */
 export async function analizarEvidenciaVisual(
   input: AnalizarEvidenciaInput
 ): Promise<GeminiEvidenceResult> {
-  try {
-    const ai = createClient(input.apiKey);
-    const response = await ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents: [
-        {
-          inlineData: {
-            data: input.imageBase64,
+  const config = resolveInputAiConfig(input);
+  const meta = resolveEffectiveProviderMeta(config);
+
+  const userPrompt = [
+    `Código del anexo: ${input.codigoAnexo}`,
+    `Obligación contractual literal: "${input.obligacionLiteral}"`,
+    `Acción realizada reportada: "${input.accionRealizada || "Sin descripción aún"}"`,
+    "Genera una etiqueta corta para la tabla de evidencias y un pie de foto formal para la sección de anexos.",
+  ].join("\n");
+
+  const systemInstruction = [
+    "Eres un asistente documental del SENA para el formato GCCON-F-087 V3.",
+    "Analiza el soporte documental (ya anonimizado por el contratista) en relación con la obligación y la acción descrita.",
+    "Reglas estrictas:",
+    "1. No transcribas ni menciones cédulas, teléfonos, correos ni nombres personales visibles.",
+    "2. `etiqueta_tabla` debe ser breve, clara y terminar en punto (máximo 75 caracteres), ej: 'Captura de pantalla del módulo de reportes implementado.'",
+    "3. `pie_de_foto` debe describir objetivamente lo que evidencia el soporte respecto al cumplimiento de la obligación.",
+  ].join("\n");
+
+  let rawText: string;
+
+  if (meta.supportsVisionHint) {
+    try {
+      rawText = await executeUnifiedAiRequest({
+        config,
+        userText: userPrompt,
+        attachments: [
+          {
+            dataBase64: input.imageBase64,
             mimeType: input.mimeType,
           },
-        },
-        {
-          text: [
-            `Código del anexo: ${input.codigoAnexo}`,
-            `Obligación contractual literal: "${input.obligacionLiteral}"`,
-            `Acción realizada reportada: "${input.accionRealizada || "Sin descripción aún"}"`,
-            "Genera una etiqueta corta para la tabla de evidencias y un pie de foto formal para la sección de anexos.",
-          ].join("\n"),
-        },
-      ],
-      config: {
+        ],
+        systemInstruction,
         temperature: 0.2,
-        responseMimeType: "application/json",
-        responseSchema: ANALIZAR_EVIDENCIA_SCHEMA,
-        systemInstruction: [
-          "Eres un asistente documental del SENA para el formato GCCON-F-087 V3.",
-          "Analiza la captura visual (ya anonimizada por el contratista) en relación con la obligación y la acción descrita.",
-          "Reglas estrictas:",
-          "1. No transcribas ni menciones cédulas, teléfonos, correos ni nombres personales visibles.",
-          "2. `etiqueta_tabla` debe ser breve, clara y terminar en punto (máximo 75 caracteres), ej: 'Captura de pantalla del módulo de reportes implementado.'",
-          "3. `pie_de_foto` debe describir objetivamente lo que evidencia la imagen respecto al cumplimiento de la obligación.",
-        ].join("\n"),
-      },
+        expectJson: true,
+        geminiSchema: ANALIZAR_EVIDENCIA_SCHEMA,
+        jsonSchemaInstruction: ANALIZAR_EVIDENCIA_JSON_HINT,
+      });
+    } catch (err) {
+      if (err instanceof VisionUnsupportedError) {
+        rawText = await executeUnifiedAiRequest({
+          config,
+          userText: userPrompt,
+          systemInstruction,
+          temperature: 0.2,
+          expectJson: true,
+          geminiSchema: ANALIZAR_EVIDENCIA_SCHEMA,
+          jsonSchemaInstruction: ANALIZAR_EVIDENCIA_JSON_HINT,
+        });
+      } else {
+        throw err;
+      }
+    }
+  } else {
+    rawText = await executeUnifiedAiRequest({
+      config,
+      userText: userPrompt,
+      systemInstruction,
+      temperature: 0.2,
+      expectJson: true,
+      geminiSchema: ANALIZAR_EVIDENCIA_SCHEMA,
+      jsonSchemaInstruction: ANALIZAR_EVIDENCIA_JSON_HINT,
     });
-
-    const parsed = parseJsonResponse<GeminiEvidenceResult>(
-      response.text,
-      "No se pudo interpretar la respuesta JSON del Agente Visual."
-    );
-    return {
-      etiqueta_tabla:
-        parsed.etiqueta_tabla?.trim() || `Soporte ${input.codigoAnexo}.`,
-      pie_de_foto:
-        parsed.pie_de_foto?.trim() ||
-        `Evidencia documental correspondiente al ${input.codigoAnexo}.`,
-    };
-  } catch (err) {
-    throw new Error(humanizeGeminiError(err));
   }
+
+  const parsed = parseJsonResponse<GeminiEvidenceResult>(
+    rawText,
+    "No se pudo interpretar la respuesta JSON del Agente de Evidencias."
+  );
+  return {
+    etiqueta_tabla:
+      parsed.etiqueta_tabla?.trim() || `Soporte ${input.codigoAnexo}.`,
+    pie_de_foto:
+      parsed.pie_de_foto?.trim() ||
+      `Evidencia documental correspondiente al ${input.codigoAnexo}.`,
+  };
 }
 
 const AUDITAR_INFORME_SCHEMA: Schema = {
@@ -335,6 +491,17 @@ const AUDITAR_INFORME_SCHEMA: Schema = {
   required: ["aprobado", "hallazgos"],
 };
 
+const AUDITAR_INFORME_JSON_HINT = `{
+  "aprobado": true,
+  "hallazgos": [
+    {
+      "obligacion_id": "ID exacto de la obligación o 'GENERAL'",
+      "severidad": "error | warning | info",
+      "mensaje": "Explicación breve y accionable en español"
+    }
+  ]
+}`;
+
 function scrubPiiText(text: string): string {
   return text
     .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "[CORREO_PROTEGIDO]")
@@ -367,7 +534,7 @@ export interface SanitizedAuditReportPayload {
 }
 
 /**
- * Sanea el informe antes de enviarlo a Gemini cumpliendo la Ley 1581 de 2012:
+ * Sanea el informe antes de enviarlo al proveedor IA cumpliendo la Ley 1581 de 2012:
  * excluye cédula, lugar de expedición, nombre completo, firma, API key e imágenes binarias.
  */
 export function sanitizeReportForAudit(
@@ -414,68 +581,64 @@ export function sanitizeReportForAudit(
 }
 
 /**
- * Agente 3 (temperature: 0.1): Audita coherencia semántica, tiempos verbales
- * (primera persona singular / pasado), anexos faltantes y privacidad antes de exportar.
+ * Agente 3 (temperature: 0.1): Audita coherencia semántica, tiempos verbales,
+ * anexos faltantes y privacidad antes de exportar.
  */
 export async function auditarInformeAntesDeExportar(input: {
-  apiKey: string;
+  apiKey?: string;
+  aiConfig?: AiProviderConfig | null;
   profile: UserProfile;
   report: MonthlyReport;
 }): Promise<GeminiAuditResult> {
-  try {
-    const ai = createClient(input.apiKey);
-    const sanitized = sanitizeReportForAudit(input.profile, input.report);
+  const config = resolveInputAiConfig(input);
+  const sanitized = sanitizeReportForAudit(input.profile, input.report);
 
-    const response = await ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents: [
-        "Audita el siguiente informe contractual saneado (formato SENA GCCON-F-087 V3):",
-        JSON.stringify(sanitized, null, 2),
-      ].join("\n\n"),
-      config: {
-        temperature: 0.1,
-        responseMimeType: "application/json",
-        responseSchema: AUDITAR_INFORME_SCHEMA,
-        systemInstruction: [
-          "Eres un auditor contractual del SENA especializado en el formato GCCON-F-087 V3.",
-          "Revisa únicamente el JSON saneado (sin datos personales por Ley 1581 de 2012) y evalúa:",
-          "1. Coherencia semántica entre cada `obligacion_literal` y `acciones_redactadas`.",
-          "2. Tiempo verbal: las acciones ejecutadas deben estar redactadas en tiempo pasado institucional (ej. 'Se desarrolló...', 'Se ejecutó...', 'Se actualizó...' o pasado formal), evitando infinitivos sueltos como 'Realizar', 'Apoyar'.",
-          "3. Obligaciones ejecutadas sin acciones suficientes (<15 chars) o sin anexos de evidencia (marcar falta de anexos como 'warning' si la acción es clara, o 'error' si falta acción).",
-          "4. Obligaciones marcadas como `ejecutada: false` deben tener 0 anexos.",
-          "5. Si `tiene_firma_digital` es false o `tiene_planilla_pila` es false, reporta 'error' en `obligacion_id: 'GENERAL'`.",
-          "6. Si todo es coherente y no hay errores críticos, devuelve `aprobado: true` y un resumen 'info' si aplica.",
-        ].join("\n"),
-      },
-    });
+  const rawText = await executeUnifiedAiRequest({
+    config,
+    userText: [
+      "Audita el siguiente informe contractual saneado (formato SENA GCCON-F-087 V3):",
+      JSON.stringify(sanitized, null, 2),
+    ].join("\n\n"),
+    systemInstruction: [
+      "Eres un auditor contractual del SENA especializado en el formato GCCON-F-087 V3.",
+      "Revisa únicamente el JSON saneado (sin datos personales por Ley 1581 de 2012) y evalúa:",
+      "1. Coherencia semántica entre cada `obligacion_literal` y `acciones_redactadas`.",
+      "2. Tiempo verbal: las acciones ejecutadas deben estar redactadas en tiempo pasado institucional (ej. 'Se desarrolló...', 'Se ejecutó...', 'Se actualizó...' o pasado formal), evitando infinitivos sueltos como 'Realizar', 'Apoyar'.",
+      "3. Obligaciones ejecutadas sin acciones suficientes (<15 chars) o sin anexos de evidencia (marcar falta de anexos como 'warning' si la acción es clara, o 'error' si falta acción).",
+      "4. Obligaciones marcadas como `ejecutada: false` deben tener 0 anexos.",
+      "5. Si `tiene_firma_digital` es false o `tiene_planilla_pila` es false, reporta 'error' en `obligacion_id: 'GENERAL'`.",
+      "6. Si todo es coherente y no hay errores críticos, devuelve `aprobado: true` y un resumen 'info' si aplica.",
+    ].join("\n"),
+    temperature: 0.1,
+    expectJson: true,
+    geminiSchema: AUDITAR_INFORME_SCHEMA,
+    jsonSchemaInstruction: AUDITAR_INFORME_JSON_HINT,
+  });
 
-    const parsed = parseJsonResponse<GeminiAuditResult>(
-      response.text,
-      "No se pudo interpretar la respuesta JSON del Agente Auditor."
-    );
+  const parsed = parseJsonResponse<GeminiAuditResult>(
+    rawText,
+    "No se pudo interpretar la respuesta JSON del Agente Auditor."
+  );
 
-    const normalizedHallazgos: AuditHallazgo[] = Array.isArray(parsed.hallazgos)
-      ? parsed.hallazgos.map((h) => ({
-          obligacion_id: h.obligacion_id || "GENERAL",
-          severidad:
-            h.severidad === "error" ||
-            h.severidad === "warning" ||
-            h.severidad === "info"
-              ? h.severidad
-              : "info",
-          mensaje: h.mensaje || "",
-        }))
-      : [];
+  const normalizedHallazgos: AuditHallazgo[] = Array.isArray(parsed.hallazgos)
+    ? parsed.hallazgos.map((h) => ({
+        obligacion_id: h.obligacion_id || "GENERAL",
+        severidad:
+          h.severidad === "error" ||
+          h.severidad === "warning" ||
+          h.severidad === "info"
+            ? h.severidad
+            : "info",
+        mensaje: h.mensaje || "",
+      }))
+    : [];
 
-    const hasErrors = normalizedHallazgos.some((h) => h.severidad === "error");
+  const hasErrors = normalizedHallazgos.some((h) => h.severidad === "error");
 
-    return {
-      aprobado: Boolean(parsed.aprobado) && !hasErrors,
-      hallazgos: normalizedHallazgos,
-    };
-  } catch (err) {
-    throw new Error(humanizeGeminiError(err));
-  }
+  return {
+    aprobado: Boolean(parsed.aprobado) && !hasErrors,
+    hallazgos: normalizedHallazgos,
+  };
 }
 
 const EXTRAER_DOCUMENTO_SCHEMA: Schema = {
@@ -610,6 +773,28 @@ const EXTRAER_DOCUMENTO_SCHEMA: Schema = {
   ],
 };
 
+const EXTRAER_DOCUMENTO_JSON_HINT = `{
+  "fullName": "",
+  "documentId": "",
+  "documentIssuePlace": "",
+  "city": "",
+  "contractNumber": "",
+  "contractYear": 2026,
+  "supervisorName": "",
+  "supervisorRole": "",
+  "trainingCenter": "",
+  "regional": "",
+  "paymentTermsText": "",
+  "monthlyValue": "",
+  "contractTermText": "",
+  "contractObject": "",
+  "socialSecurityNumber": "",
+  "socialSecurityOperator": "",
+  "obligaciones": [
+    { "orden": 1, "literal": "", "accion_realizada": "", "inactiva": false }
+  ]
+}`;
+
 interface RawExtractedDocumentJson {
   fullName: string;
   documentId: string;
@@ -636,7 +821,8 @@ interface RawExtractedDocumentJson {
 }
 
 export interface ExtraerDocumentoInput {
-  apiKey: string;
+  apiKey?: string;
+  aiConfig?: AiProviderConfig | null;
   extractedText?: string;
   pdfBase64?: string;
   fileName?: string;
@@ -645,7 +831,6 @@ export interface ExtraerDocumentoInput {
 function trimTextBeforeAnnexGallery(rawText: string): string {
   const clean = rawText.trim();
   if (clean.length <= 36000) return clean;
-  // Si el documento es muy largo por los pies de foto de ANEXOS al final, cortar en la sección ANEXOS posterior a la firma
   const anexosMatch = clean.search(/\nANEXOS\s*\nAnexo\s+1(?:\.1)?\b/i);
   if (anexosMatch > 1500) {
     return clean.slice(0, Math.min(anexosMatch, 42000));
@@ -661,134 +846,124 @@ function trimTextBeforeAnnexGallery(rawText: string): string {
 export async function extraerResponsabilidadesDocumento(
   input: ExtraerDocumentoInput
 ): Promise<ParsedPreviousReport> {
-  try {
-    const ai = createClient(input.apiKey);
-    const trimmedText = input.extractedText
-      ? trimTextBeforeAnnexGallery(input.extractedText)
-      : "";
+  const config = resolveInputAiConfig(input);
+  const trimmedText = input.extractedText
+    ? trimTextBeforeAnnexGallery(input.extractedText)
+    : "";
 
-    const parts: Array<
-      | { text: string }
-      | { inlineData: { data: string; mimeType: string } }
-    > = [];
+  const promptHeader = [
+    `Archivo fuente: ${input.fileName || "documento_contractual"}`,
+    "Extrae TODAS las responsabilidades / obligaciones contractuales del contratista y los datos del encabezado/contrato.",
+  ];
 
-    if (input.pdfBase64) {
-      parts.push({
-        inlineData: {
-          data: input.pdfBase64,
-          mimeType: "application/pdf",
-        },
-      });
-    }
-
-    const promptHeader = [
-      `Archivo fuente: ${input.fileName || "documento_contractual"}`,
-      "Extrae TODAS las responsabilidades / obligaciones contractuales del contratista y los datos del encabezado/contrato.",
-    ];
-
-    if (trimmedText.length > 0) {
-      promptHeader.push(
-        "CONTENIDO EXTRAÍDO DEL DOCUMENTO:\n" + trimmedText
-      );
-    }
-
-    parts.push({ text: promptHeader.join("\n\n") });
-
-    const response = await ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents: parts,
-      config: {
-        temperature: 0.1,
-        responseMimeType: "application/json",
-        responseSchema: EXTRAER_DOCUMENTO_SCHEMA,
-        systemInstruction: [
-          "Eres un extractor documental jurídico-técnico especializado en informes de ejecución contractual SENA (formato GCCON-F-087 V3) y contratos SECOP.",
-          "Tu objetivo principal es extraer el 100% de las RESPONSABILIDADES / OBLIGACIONES CONTRACTUALES del contratista junto con los metadatos del oficio.",
-          "Reglas estrictas e innegociables:",
-          "1. En informes GCCON-F-087 V3 existe una tabla 'Ejecución mensual de actividades' con columnas: 'Nro. | Obligaciones | Acciones realizadas | Evidencias'.",
-          "   - `literal` DEBE contener ÚNICAMENTE el texto íntegro y exacto de la columna 'Obligaciones' (o 'Responsabilidades' / 'Obligaciones específicas' si es un contrato). PROHIBIDO resumir, parafrasear o truncar palabras.",
-          "   - `accion_realizada` DEBE contener el texto de la columna 'Acciones realizadas' de esa fila (vacío si dice 'Durante este periodo objeto de pago no se realizó esta actividad' o 'No aplica').",
-          "   - `inactiva` es true SOLO cuando la fila indica que no se realizó la actividad en el periodo o 'No aplica'.",
-          "2. NO incluyas filas de la tabla de desplazamientos/viajes ni los pies de foto de la galería final 'ANEXOS' como obligaciones.",
-          "3. Extrae TODAS las obligaciones numeradas (ej. de la 1 a la 15 o las que tenga el documento) sin omitir ninguna.",
-          "4. Para `documentId` extrae la cédula del CONTRATISTA (no la de asistentes en listas de asistencia de los anexos).",
-        ].join("\n"),
-      },
-    });
-
-    const raw = parseJsonResponse<RawExtractedDocumentJson>(
-      response.text,
-      "No se pudo interpretar el JSON de extracción documental con IA."
-    );
-
-    const obligations: Obligation[] = [];
-    const referenceActions: Record<number, string> = {};
-    const inactivityOrders: number[] = [];
-
-    const sortedItems = Array.isArray(raw.obligaciones)
-      ? [...raw.obligaciones]
-          .filter((item) => item && typeof item.literal === "string" && item.literal.trim().length >= 10)
-          .sort((a, b) => (a.orden || 0) - (b.orden || 0))
-      : [];
-
-    sortedItems.forEach((item, idx) => {
-      const literal = item.literal.replace(/\s+/g, " ").trim();
-      if (obligations.some((existing) => existing.literal === literal)) {
-        return;
-      }
-      const order = obligations.length + 1;
-      obligations.push({
-        id: `ob-parsed-${idx + 1}`,
-        order,
-        literal,
-      });
-
-      const actionClean = (item.accion_realizada || "").trim();
-      if (item.inactiva) {
-        inactivityOrders.push(order);
-      } else if (actionClean.length >= 10) {
-        referenceActions[order] = actionClean;
-      }
-    });
-
-    const cleanOpt = (val?: string): string | undefined => {
-      const t = val?.trim();
-      return t && t.length > 0 ? t : undefined;
-    };
-
-    return {
-      fullName: cleanOpt(raw.fullName),
-      documentId: cleanOpt(raw.documentId),
-      documentIssuePlace: cleanOpt(raw.documentIssuePlace),
-      city: cleanOpt(raw.city),
-      contractNumber: cleanOpt(raw.contractNumber),
-      contractYear:
-        typeof raw.contractYear === "number" &&
-        raw.contractYear >= 2020 &&
-        raw.contractYear <= 2035
-          ? raw.contractYear
-          : undefined,
-      supervisorName: cleanOpt(raw.supervisorName),
-      supervisorRole: cleanOpt(raw.supervisorRole),
-      trainingCenter: cleanOpt(raw.trainingCenter),
-      regional: cleanOpt(raw.regional),
-      paymentTermsText: cleanOpt(raw.paymentTermsText),
-      monthlyValue: cleanOpt(raw.monthlyValue),
-      contractTermText: cleanOpt(raw.contractTermText),
-      contractObject: cleanOpt(raw.contractObject),
-      socialSecurityNumber: cleanOpt(raw.socialSecurityNumber),
-      socialSecurityOperator: cleanOpt(raw.socialSecurityOperator),
-      obligations,
-      referenceActions,
-      inactivityOrders,
-    };
-  } catch (err) {
-    throw new Error(humanizeGeminiError(err));
+  if (trimmedText.length > 0) {
+    promptHeader.push("CONTENIDO EXTRAÍDO DEL DOCUMENTO:\n" + trimmedText);
   }
+
+  const rawText = await executeUnifiedAiRequest({
+    config,
+    userText: promptHeader.join("\n\n"),
+    attachments: input.pdfBase64
+      ? [
+          {
+            dataBase64: input.pdfBase64,
+            mimeType: "application/pdf",
+          },
+        ]
+      : undefined,
+    systemInstruction: [
+      "Eres un extractor documental jurídico-técnico especializado en informes de ejecución contractual SENA (formato GCCON-F-087 V3) y contratos SECOP.",
+      "Tu objetivo principal es extraer el 100% de las RESPONSABILIDADES / OBLIGACIONES CONTRACTUALES del contratista junto con los metadatos del oficio.",
+      "Reglas estrictas e innegociables:",
+      "1. En informes GCCON-F-087 V3 existe una tabla 'Ejecución mensual de actividades' con columnas: 'Nro. | Obligaciones | Acciones realizadas | Evidencias'.",
+      "   - `literal` DEBE contener ÚNICAMENTE el texto íntegro y exacto de la columna 'Obligaciones' (o 'Responsabilidades' / 'Obligaciones específicas' si es un contrato). PROHIBIDO resumir, parafrasear o truncar palabras.",
+      "   - `accion_realizada` DEBE contener el texto de la columna 'Acciones realizadas' de esa fila (vacío si dice 'Durante este periodo objeto de pago no se realizó esta actividad' o 'No aplica').",
+      "   - `inactiva` es true SOLO cuando la fila indica que no se realizó la actividad en el periodo o 'No aplica'.",
+      "2. NO incluyas filas de la tabla de desplazamientos/viajes ni los pies de foto de la galería final 'ANEXOS' como obligaciones.",
+      "3. Extrae TODAS las obligaciones numeradas (ej. de la 1 a la 15 o las que tenga el documento) sin omitir ninguna.",
+      "4. Para `documentId` extrae la cédula del CONTRATISTA (no la de asistentes en listas de asistencia de los anexos).",
+    ].join("\n"),
+    temperature: 0.1,
+    expectJson: true,
+    geminiSchema: EXTRAER_DOCUMENTO_SCHEMA,
+    jsonSchemaInstruction: EXTRAER_DOCUMENTO_JSON_HINT,
+  });
+
+  const raw = parseJsonResponse<RawExtractedDocumentJson>(
+    rawText,
+    "No se pudo interpretar el JSON de extracción documental con IA."
+  );
+
+  const obligations: Obligation[] = [];
+  const referenceActions: Record<number, string> = {};
+  const inactivityOrders: number[] = [];
+
+  const sortedItems = Array.isArray(raw.obligaciones)
+    ? [...raw.obligaciones]
+        .filter(
+          (item) =>
+            item &&
+            typeof item.literal === "string" &&
+            item.literal.trim().length >= 10
+        )
+        .sort((a, b) => (a.orden || 0) - (b.orden || 0))
+    : [];
+
+  sortedItems.forEach((item, idx) => {
+    const literal = item.literal.replace(/\s+/g, " ").trim();
+    if (obligations.some((existing) => existing.literal === literal)) {
+      return;
+    }
+    const order = obligations.length + 1;
+    obligations.push({
+      id: `ob-parsed-${idx + 1}`,
+      order,
+      literal,
+    });
+
+    const actionClean = (item.accion_realizada || "").trim();
+    if (item.inactiva) {
+      inactivityOrders.push(order);
+    } else if (actionClean.length >= 10) {
+      referenceActions[order] = actionClean;
+    }
+  });
+
+  const cleanOpt = (val?: string): string | undefined => {
+    const t = val?.trim();
+    return t && t.length > 0 ? t : undefined;
+  };
+
+  return {
+    fullName: cleanOpt(raw.fullName),
+    documentId: cleanOpt(raw.documentId),
+    documentIssuePlace: cleanOpt(raw.documentIssuePlace),
+    city: cleanOpt(raw.city),
+    contractNumber: cleanOpt(raw.contractNumber),
+    contractYear:
+      typeof raw.contractYear === "number" &&
+      raw.contractYear >= 2020 &&
+      raw.contractYear <= 2035
+        ? raw.contractYear
+        : undefined,
+    supervisorName: cleanOpt(raw.supervisorName),
+    supervisorRole: cleanOpt(raw.supervisorRole),
+    trainingCenter: cleanOpt(raw.trainingCenter),
+    regional: cleanOpt(raw.regional),
+    paymentTermsText: cleanOpt(raw.paymentTermsText),
+    monthlyValue: cleanOpt(raw.monthlyValue),
+    contractTermText: cleanOpt(raw.contractTermText),
+    contractObject: cleanOpt(raw.contractObject),
+    socialSecurityNumber: cleanOpt(raw.socialSecurityNumber),
+    socialSecurityOperator: cleanOpt(raw.socialSecurityOperator),
+    obligations,
+    referenceActions,
+    inactivityOrders,
+  };
 }
 
 /**
- * Combina la extracción determinística (XML/PDF) con la extracción neuronal (Gemini),
+ * Combina la extracción determinística (XML/PDF) con la extracción neuronal (IA),
  * priorizando la lista de responsabilidades más completa y preservando campos como signatureBase64.
  */
 export function mergeParsedReports(

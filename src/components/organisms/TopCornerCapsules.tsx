@@ -13,6 +13,7 @@ export interface TopCornerCapsulesProps {
   signatureUrl: string | null;
   showHomeButton?: boolean;
   hasGeminiKey?: boolean;
+  activeAiLabel?: string;
   onOpenAiConfig?: () => void;
 }
 
@@ -23,6 +24,7 @@ export function TopCornerCapsules({
   signatureUrl,
   showHomeButton,
   hasGeminiKey = false,
+  activeAiLabel,
   onOpenAiConfig,
 }: TopCornerCapsulesProps) {
   const pathname = usePathname();
@@ -52,7 +54,7 @@ export function TopCornerCapsules({
           <button
             type="button"
             onClick={onOpenAiConfig}
-            title="Configurar API Key gratuita de Google AI Studio (Gemini 2.5 Flash)"
+            title="Configurar motor de Inteligencia Artificial (Google AI Studio gratis u otros proveedores)"
             className={cn(
               "inline-flex h-[42px] items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold shadow-[0_6px_18px_rgba(15,23,42,0.06)] backdrop-blur-xl transition-all hover:shadow-[0_8px_22px_rgba(124,58,237,0.16)] cursor-pointer",
               hasGeminiKey
@@ -62,7 +64,7 @@ export function TopCornerCapsules({
           >
             <Sparkles className="h-3.5 w-3.5 text-[#7C3AED]" />
             <span className="hidden md:inline">
-              {hasGeminiKey ? "Gemini 2.5" : "IA Gratis"}
+              {hasGeminiKey ? activeAiLabel || "IA Activa" : "IA Gratis"}
             </span>
           </button>
         )}

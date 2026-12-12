@@ -8,6 +8,7 @@ export interface LandingTemplateProps {
   contractLabel: string;
   signatureUrl: string | null;
   hasGeminiKey?: boolean;
+  activeAiLabel?: string;
   onOpenAiConfig?: () => void;
   children: React.ReactNode;
 }
@@ -17,6 +18,7 @@ export function LandingTemplate({
   contractLabel,
   signatureUrl,
   hasGeminiKey = false,
+  activeAiLabel,
   onOpenAiConfig,
   children,
 }: LandingTemplateProps) {
@@ -28,6 +30,7 @@ export function LandingTemplate({
       signatureUrl={signatureUrl}
       currentStep={null}
       hasGeminiKey={hasGeminiKey}
+      activeAiLabel={activeAiLabel}
       onOpenAiConfig={onOpenAiConfig}
       centerContent
     >

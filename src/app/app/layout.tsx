@@ -10,10 +10,11 @@ function SpatialAppShell({ children }: { children: React.ReactNode }) {
   const {
     currentStep,
     profile,
-    geminiApiKey,
+    aiConfig,
+    aiMeta,
     aiModalOpen,
     setAiModalOpen,
-    saveGeminiApiKey,
+    saveAiConfig,
   } = useWizard();
   const signatureUrl = useBlobUrl(profile?.signatureBlob);
 
@@ -33,7 +34,8 @@ function SpatialAppShell({ children }: { children: React.ReactNode }) {
         contractLabel={displayContract}
         signatureUrl={signatureUrl}
         currentStep={currentStep}
-        hasGeminiKey={Boolean(geminiApiKey)}
+        hasGeminiKey={aiMeta.hasApiKey}
+        activeAiLabel={aiMeta.capsuleLabel}
         onOpenAiConfig={() => setAiModalOpen(true)}
       >
         {children}
@@ -42,8 +44,8 @@ function SpatialAppShell({ children }: { children: React.ReactNode }) {
       <ApiKeyModal
         open={aiModalOpen}
         onOpenChange={setAiModalOpen}
-        currentApiKey={geminiApiKey}
-        onSaveApiKey={saveGeminiApiKey}
+        aiConfig={aiConfig}
+        onSaveAiConfig={saveAiConfig}
       />
     </>
   );
