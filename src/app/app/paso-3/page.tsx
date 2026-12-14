@@ -355,7 +355,7 @@ export default function Estacion03TarjetasPage() {
     try {
       const result = await importDocumentHybrid({
         file,
-        geminiApiKey,
+        geminiApiKey: aiConfig.apiKey,
         isOffline,
       });
 
