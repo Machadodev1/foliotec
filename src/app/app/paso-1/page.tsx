@@ -1,18 +1,41 @@
 "use client";
 
 import * as React from "react";
+import Link from "next/link";
+import {
+  ChevronDown,
+  ChevronUp,
+  ArrowRight,
+  ListChecks,
+  History,
+  Sparkles,
+} from "lucide-react";
 import { useWizard } from "@/hooks/use-wizard";
+import { useOffline } from "@/hooks/use-offline";
 import { useBlobUrl } from "@/hooks/use-blob-url";
-import { StationEyebrow, StatusPill } from "@/components/atoms";
+import {
+  base64ToPngBlob,
+  importDocumentHybrid,
+} from "@/lib/docx/importDocumentClient";
+import { StationEyebrow, StatusPill, GlassCard } from "@/components/atoms";
 import {
   ImportReportCard,
   ContractualDataCard,
   LiveSignatureCard,
 } from "@/components/organisms";
-import type { Obligation, ParsedPreviousReport, UserProfile } from "@/types";
+import { Button } from "@/components/ui/button";
+import type { MonthlyReport, Obligation, UserProfile } from "@/types";
 
 export default function Estacion01PerfilPage() {
-  const { profile, upsertProfile, isLoading } = useWizard();
+  const {
+    profile,
+    activeReport,
+    geminiApiKey,
+    openAiKeyModal,
+    upsertProfile,
+    updateActiveReport,
+    isLoading,
+  } = useWizard();
 
   if (isLoading) {
     return (
@@ -26,20 +49,38 @@ export default function Estacion01PerfilPage() {
     <Estacion01PerfilForm
       key="perfil-form-mounted"
       profile={profile}
+      activeReport={activeReport}
+      geminiApiKey={geminiApiKey}
+      openAiKeyModal={openAiKeyModal}
       upsertProfile={upsertProfile}
+      updateActiveReport={updateActiveReport}
     />
   );
 }
 
 function Estacion01PerfilForm({
   profile,
+  activeReport,
+  geminiApiKey,
+  openAiKeyModal,
   upsertProfile,
+  updateActiveReport,
 }: {
   profile: UserProfile | null;
+  activeReport: MonthlyReport | null;
+  geminiApiKey: string | null;
+  openAiKeyModal: () => void;
   upsertProfile: (
     data: Omit<UserProfile, "id" | "updatedAt">
   ) => Promise<UserProfile>;
+  updateActiveReport: (
+    updater:
+      | Partial<MonthlyReport>
+      | ((prev: MonthlyReport) => MonthlyReport)
+  ) => Promise<MonthlyReport>;
 }) {
+  const { isOffline } = useOffline();
+
   const [fullName, setFullName] = React.useState(
     () => profile?.fullName ?? ""
   );
@@ -83,6 +124,7 @@ function Estacion01PerfilForm({
   const [referenceActions, setReferenceActions] = React.useState<
     Record<number, string> | undefined
   >(() => profile?.referenceActions);
+  const [inactivityOrders, setInactivityOrders] = React.useState<number[]>([]);
   const [sourceFileName, setSourceFileName] = React.useState<string | null>(
     () => profile?.sourceFileName ?? null
   );
@@ -92,6 +134,8 @@ function Estacion01PerfilForm({
   const signaturePreviewUrl = useBlobUrl(signatureBlob);
   const [isParsing, setIsParsing] = React.useState(false);
   const [savedFeedback, setSavedFeedback] = React.useState<string | null>(null);
+  const [showObligationsList, setShowObligationsList] = React.useState(false);
+  const [isLoadingActions, setIsLoadingActions] = React.useState(false);
 
   const hasUserEditedRef = React.useRef(false);
   const profileMetaRef = React.useRef(profile);
@@ -115,6 +159,7 @@ function Estacion01PerfilForm({
       city?: string;
       contractNumber?: string;
       contractYear?: number;
+      regional?: string;
       trainingCenter?: string;
       supervisorName?: string;
       supervisorRole?: string;
@@ -173,7 +218,7 @@ function Estacion01PerfilForm({
         contractObject: nextObject.trim(),
         paymentTermsText: nextPaymentTerms.trim(),
         contractTermText: nextTerm.trim(),
-        regional: currentMeta?.regional ?? "",
+        regional: overrides?.regional ?? currentMeta?.regional ?? "",
         trainingCenter: nextCenter.trim(),
         supervisorName: nextSupervisor.trim(),
         supervisorRole: nextSupRole.trim(),
@@ -231,48 +276,55 @@ function Estacion01PerfilForm({
   ]);
 
   const handleImportFile = async (file: File) => {
-    if (file.name.toLowerCase().endsWith(".pdf")) {
-      setSavedFeedback(
-        "La extracción automática opera sobre informes .docx (GCCON-F-087 V3)."
-      );
-      return;
-    }
-
     setIsParsing(true);
     setSavedFeedback(null);
     try {
-      const fd = new FormData();
-      fd.append("file", file);
-      const res = await fetch("/api/parse-docx", { method: "POST", body: fd });
-      const data = (await res.json()) as {
-        parsed?: ParsedPreviousReport;
-        error?: string;
-      };
+      const result = await importDocumentHybrid({
+        file,
+        geminiApiKey,
+        isOffline,
+      });
 
-      if (!res.ok || !data.parsed) {
+      if (result.needsApiKeyForPdf) {
         setSavedFeedback(
-          data.error || "No se pudo analizar el archivo .docx."
+          "Este PDF requiere la IA de Google Gemini para extraer sus responsabilidades. Conecta tu API Key gratuita de Google AI Studio y vuelve a subirlo."
         );
+        openAiKeyModal();
         return;
       }
 
-      const parsed = data.parsed;
-      const nextName = parsed.fullName || fullName;
-      const nextDoc = parsed.documentId || documentId;
-      const nextIssuePlace = parsed.documentIssuePlace || documentIssuePlace;
-      const nextCity = parsed.city || city;
-      const nextContract = parsed.contractNumber || contractNumber;
-      const nextContractYear = parsed.contractYear || contractYear;
-      const nextCenter = parsed.trainingCenter || trainingCenter;
-      const nextSup = parsed.supervisorName || supervisorName;
-      const nextSupRole = parsed.supervisorRole || supervisorRole;
-      const nextPaymentTerms = parsed.paymentTermsText || paymentTermsText;
-      const nextTerm = parsed.contractTermText || contractTermText;
-      const nextObject = parsed.contractObject || contractObject;
-      const extractedObs = parsed.obligations?.length ? parsed.obligations : null;
+      const finalParsed = result.parsed;
+      const nextName = finalParsed.fullName || fullName;
+      const nextDoc = finalParsed.documentId || documentId;
+      const nextIssuePlace =
+        finalParsed.documentIssuePlace || documentIssuePlace;
+      const nextCity = finalParsed.city || city;
+      const nextContract = finalParsed.contractNumber || contractNumber;
+      const nextContractYear = finalParsed.contractYear || contractYear;
+      const nextCenter = finalParsed.trainingCenter || trainingCenter;
+      const nextSup = finalParsed.supervisorName || supervisorName;
+      const nextSupRole = finalParsed.supervisorRole || supervisorRole;
+      const nextPaymentTerms =
+        finalParsed.paymentTermsText || paymentTermsText;
+      const nextTerm = finalParsed.contractTermText || contractTermText;
+      const nextObject = finalParsed.contractObject || contractObject;
+      const extractedObs = finalParsed.obligations?.length
+        ? finalParsed.obligations
+        : null;
       const nextObs = extractedObs ?? obligations;
       const nextLocked = Boolean(extractedObs);
-      const nextRefActions = parsed.referenceActions ?? referenceActions;
+      const nextRefActions = finalParsed.referenceActions ?? referenceActions;
+      const nextInactivity = finalParsed.inactivityOrders ?? [];
+
+      let nextSigBlob: Blob | null | undefined = undefined;
+      if (finalParsed.signatureBase64 && !signatureBlob) {
+        try {
+          nextSigBlob = base64ToPngBlob(finalParsed.signatureBase64);
+          setSignatureBlob(nextSigBlob);
+        } catch {
+          nextSigBlob = undefined;
+        }
+      }
 
       hasUserEditedRef.current = false;
       setFullName(nextName);
@@ -290,7 +342,11 @@ function Estacion01PerfilForm({
       setObligations(nextObs);
       setObligationsLocked(nextLocked);
       setReferenceActions(nextRefActions);
+      setInactivityOrders(nextInactivity);
       setSourceFileName(file.name);
+      if (extractedObs && extractedObs.length > 0) {
+        setShowObligationsList(true);
+      }
 
       await persistProfile({
         fullName: nextName,
@@ -299,6 +355,7 @@ function Estacion01PerfilForm({
         city: nextCity,
         contractNumber: nextContract,
         contractYear: nextContractYear,
+        regional: finalParsed.regional,
         trainingCenter: nextCenter,
         supervisorName: nextSup,
         supervisorRole: nextSupRole,
@@ -309,12 +366,92 @@ function Estacion01PerfilForm({
         obligationsLocked: nextLocked,
         referenceActions: nextRefActions,
         sourceFileName: file.name,
+        ...(nextSigBlob !== undefined ? { signatureBlob: nextSigBlob } : {}),
       });
+
+      // Sincronizar activeReport: inicializar respuestas faltantes y valor mensual/planilla si están vacíos
+      await updateActiveReport((prev) => {
+        const nextResponses = { ...prev.responses };
+        for (const ob of nextObs) {
+          if (!nextResponses[ob.id]) {
+            nextResponses[ob.id] = {
+              obligationId: ob.id,
+              executed: true,
+              actionsText: "",
+              aiNormalized: false,
+              evidences: [],
+            };
+          }
+        }
+        return {
+          ...prev,
+          monthlyValue:
+            !prev.monthlyValue?.trim() && finalParsed.monthlyValue
+              ? finalParsed.monthlyValue
+              : prev.monthlyValue,
+          socialSecurityNumber:
+            !prev.socialSecurityNumber?.trim() &&
+            finalParsed.socialSecurityNumber
+              ? finalParsed.socialSecurityNumber
+              : prev.socialSecurityNumber,
+          socialSecurityOperator:
+            !prev.socialSecurityOperator?.trim() &&
+            finalParsed.socialSecurityOperator
+              ? finalParsed.socialSecurityOperator
+              : prev.socialSecurityOperator,
+          responses: nextResponses,
+        };
+      });
+
+      const sigMsg = nextSigBlob ? " y firma" : "";
+      const aiMsg = result.usedAi ? " (con IA Gemini)" : "";
+      const warnSuffix = result.aiWarning ? ` · Nota: ${result.aiWarning}` : "";
       setSavedFeedback(
-        `${nextObs.length} obligaciones extraídas y datos del oficio sincronizados.`
+        `${nextObs.length} responsabilidades${sigMsg} extraídas${aiMsg} y sincronizadas en IndexedDB.${warnSuffix}`
+      );
+    } catch (err) {
+      setSavedFeedback(
+        err instanceof Error
+          ? err.message
+          : "No se pudo analizar el documento seleccionado."
       );
     } finally {
       setIsParsing(false);
+    }
+  };
+
+  const handleLoadActionsIntoReport = async () => {
+    if (obligations.length === 0) return;
+    setIsLoadingActions(true);
+    try {
+      const inactiveSet = new Set(inactivityOrders);
+      await updateActiveReport((prev) => {
+        const nextResponses = { ...prev.responses };
+        for (const ob of obligations) {
+          const existing = nextResponses[ob.id];
+          const isInactive = inactiveSet.has(ob.order);
+          const refAction = referenceActions?.[ob.order]?.trim() ?? "";
+
+          nextResponses[ob.id] = {
+            obligationId: ob.id,
+            executed: !isInactive,
+            actionsText: isInactive
+              ? ""
+              : refAction || existing?.actionsText || "",
+            aiNormalized: existing?.aiNormalized ?? false,
+            evidences: existing?.evidences ?? [],
+          };
+        }
+        return {
+          ...prev,
+          responses: nextResponses,
+        };
+      });
+      setSavedFeedback(
+        "Acciones y estados del archivo cargados en el informe actual."
+      );
+    } finally {
+      setIsLoadingActions(false);
     }
   };
 
@@ -347,6 +484,10 @@ function Estacion01PerfilForm({
         .join(" ")
     : "";
 
+  const hasImportedActionsOrInactivity =
+    Boolean(referenceActions && Object.keys(referenceActions).length > 0) ||
+    inactivityOrders.length > 0;
+
   return (
     <div>
       {/* Cabecera de Estación 01 */}
@@ -373,6 +514,107 @@ function Estacion01PerfilForm({
         isParsing={isParsing}
         onSelectFile={handleImportFile}
       />
+
+      {/* Panel colapsable/scrollable de Responsabilidades / Obligaciones Extraídas */}
+      {obligations.length > 0 && (
+        <GlassCard className="mb-6 p-4 lg:p-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={() => setShowObligationsList((prev) => !prev)}
+              className="flex items-center gap-2.5 text-left cursor-pointer"
+            >
+              <div className="flex h-8 w-8 items-center justify-center rounded-xl border border-emerald-200/80 bg-emerald-50 text-[#2E8700]">
+                <ListChecks className="h-4 w-4" />
+              </div>
+              <div>
+                <h2 className="text-sm font-bold text-slate-900">
+                  Responsabilidades / Obligaciones Extraídas ({obligations.length})
+                </h2>
+                <p className="text-[11px] text-slate-500">
+                  {obligationsLocked
+                    ? "Cláusulas literales sincronizadas desde el documento contractual."
+                    : "Revisa tus responsabilidades antes de redactar las acciones en Estación 03."}
+                </p>
+              </div>
+              {showObligationsList ? (
+                <ChevronUp className="ml-1 h-4 w-4 text-slate-400" />
+              ) : (
+                <ChevronDown className="ml-1 h-4 w-4 text-slate-400" />
+              )}
+            </button>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {hasImportedActionsOrInactivity && activeReport && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={isLoadingActions}
+                  onClick={() => void handleLoadActionsIntoReport()}
+                  className="h-8 rounded-xl border-violet-200 bg-violet-50/70 px-3 text-xs font-semibold text-violet-800 hover:bg-violet-100"
+                >
+                  {isLoadingActions ? (
+                    <Sparkles className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <History className="h-3.5 w-3.5" />
+                  )}
+                  Cargar acciones del archivo en este informe
+                </Button>
+              )}
+
+              <Button
+                asChild
+                size="sm"
+                className="h-8 rounded-xl bg-[#39A900] px-3.5 text-xs font-semibold text-white hover:bg-[#2E8700]"
+              >
+                <Link href="/app/paso-3">
+                  Ir a Estación 03
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </Link>
+              </Button>
+            </div>
+          </div>
+
+          {showObligationsList && (
+            <div className="mt-4 max-h-64 space-y-2 overflow-y-auto pr-1 [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-slate-200">
+              {obligations.map((ob) => {
+                const isInactive = inactivityOrders.includes(ob.order);
+                const hasRef = Boolean(referenceActions?.[ob.order]);
+                return (
+                  <div
+                    key={ob.id}
+                    className="flex items-start gap-3 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3.5 py-2.5 text-xs"
+                  >
+                    <span className="mt-0.5 shrink-0 rounded-md bg-emerald-100/80 px-2 py-0.5 font-mono text-[11px] font-bold text-emerald-800">
+                      #{String(ob.order).padStart(2, "0")}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <p className="leading-relaxed text-slate-800">
+                        {ob.literal}
+                      </p>
+                      {(hasRef || isInactive) && (
+                        <div className="mt-1 flex flex-wrap gap-1.5">
+                          {hasRef && (
+                            <span className="rounded-full bg-violet-50 px-2 py-0.5 text-[10px] font-medium text-violet-700">
+                              Con acción de referencia
+                            </span>
+                          )}
+                          {isInactive && (
+                            <span className="rounded-full bg-slate-200/80 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                              Inactiva en el archivo
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </GlassCard>
+      )}
 
       {/* Grid Inferior de 2 Columnas */}
       <div className="grid grid-cols-1 items-stretch gap-6 lg:grid-cols-12">

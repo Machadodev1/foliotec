@@ -28,6 +28,10 @@ import {
   redactarAccionContractual,
 } from "@/lib/gemini";
 import {
+  base64ToPngBlob,
+  importDocumentHybrid,
+} from "@/lib/docx/importDocumentClient";
+import {
   ALLOWED_IMAGE_MIME_TYPES,
   MAX_IMAGE_SIZE_BYTES,
   validateUploadedFile,
@@ -181,6 +185,11 @@ export default function Estacion03TarjetasPage() {
   const [preAiDrafts, setPreAiDrafts] = React.useState<Record<string, string>>(
     {}
   );
+  const [isImportingDoc, setIsImportingDoc] = React.useState(false);
+  const [importDocFeedback, setImportDocFeedback] = React.useState<
+    string | null
+  >(null);
+  const docImportInputRef = React.useRef<HTMLInputElement | null>(null);
 
   // Estado del editor Crop + Blur
   const [editorOpen, setEditorOpen] = React.useState(false);
@@ -334,6 +343,118 @@ export default function Estacion03TarjetasPage() {
     return buildAnnexMappings(profile.obligations, activeReport.responses);
   }, [profile, activeReport]);
 
+  const handleQuickImportDocument = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    if (docImportInputRef.current) docImportInputRef.current.value = "";
+    if (!file) return;
+
+    setIsImportingDoc(true);
+    setImportDocFeedback(null);
+    try {
+      const result = await importDocumentHybrid({
+        file,
+        geminiApiKey,
+        isOffline,
+      });
+
+      if (result.needsApiKeyForPdf) {
+        setImportDocFeedback(
+          "Este PDF requiere tu API Key gratuita de Google Gemini para extraer las responsabilidades. Conéctala y vuelve a subirlo."
+        );
+        openAiKeyModal();
+        return;
+      }
+
+      const parsed = result.parsed;
+      if (parsed.obligations.length === 0) {
+        setImportDocFeedback(
+          "No se detectaron obligaciones en el archivo. Intenta conectar tu API Key de Gemini o crear tu primera obligación manualmente."
+        );
+        return;
+      }
+
+      const nextSigBlob =
+        parsed.signatureBase64 && !profile?.signatureBlob
+          ? base64ToPngBlob(parsed.signatureBase64)
+          : profile?.signatureBlob ?? null;
+
+      await upsertProfile({
+        fullName: parsed.fullName || profile?.fullName || "",
+        documentId: parsed.documentId || profile?.documentId || "",
+        documentIssuePlace:
+          parsed.documentIssuePlace || profile?.documentIssuePlace || "",
+        city: parsed.city || profile?.city || "",
+        contractNumber: parsed.contractNumber || profile?.contractNumber || "",
+        contractYear:
+          parsed.contractYear ||
+          profile?.contractYear ||
+          new Date().getFullYear(),
+        contractObject: parsed.contractObject || profile?.contractObject || "",
+        paymentTermsText:
+          parsed.paymentTermsText || profile?.paymentTermsText || "",
+        contractTermText:
+          parsed.contractTermText || profile?.contractTermText || "",
+        regional: parsed.regional || profile?.regional || "",
+        trainingCenter: parsed.trainingCenter || profile?.trainingCenter || "",
+        supervisorName: parsed.supervisorName || profile?.supervisorName || "",
+        supervisorRole: parsed.supervisorRole || profile?.supervisorRole || "",
+        obligations: parsed.obligations,
+        obligationsLocked: true,
+        referenceActions: parsed.referenceActions ?? profile?.referenceActions,
+        geminiApiKey: profile?.geminiApiKey,
+        sourceFileName: file.name,
+        signatureBlob: nextSigBlob,
+        signatureUpdatedAt: nextSigBlob
+          ? profile?.signatureUpdatedAt ?? new Date().toISOString()
+          : null,
+      });
+
+      await updateActiveReport((prev) => {
+        const nextResponses = { ...prev.responses };
+        for (const ob of parsed.obligations) {
+          if (!nextResponses[ob.id]) {
+            nextResponses[ob.id] = {
+              obligationId: ob.id,
+              executed: true,
+              actionsText: "",
+              aiNormalized: false,
+              evidences: [],
+            };
+          }
+        }
+        return {
+          ...prev,
+          monthlyValue:
+            !prev.monthlyValue?.trim() && parsed.monthlyValue
+              ? parsed.monthlyValue
+              : prev.monthlyValue,
+          socialSecurityNumber:
+            !prev.socialSecurityNumber?.trim() && parsed.socialSecurityNumber
+              ? parsed.socialSecurityNumber
+              : prev.socialSecurityNumber,
+          socialSecurityOperator:
+            !prev.socialSecurityOperator?.trim() &&
+            parsed.socialSecurityOperator
+              ? parsed.socialSecurityOperator
+              : prev.socialSecurityOperator,
+          responses: nextResponses,
+        };
+      });
+
+      setActiveIndex(0);
+    } catch (err) {
+      setImportDocFeedback(
+        err instanceof Error
+          ? err.message
+          : "No se pudo importar el documento seleccionado."
+      );
+    } finally {
+      setIsImportingDoc(false);
+    }
+  };
+
   if (isLoading) {
     return (
       <div className="py-16 text-center text-sm text-slate-500">
@@ -345,14 +466,43 @@ export default function Estacion03TarjetasPage() {
   if (!profile || obligations.length === 0 || !currentObligation || !activeReport) {
     return (
       <div className="spatial-card mx-auto max-w-lg p-8 text-center">
+        <input
+          ref={docImportInputRef}
+          type="file"
+          accept=".docx,.pdf,.txt,.md"
+          onChange={(e) => void handleQuickImportDocument(e)}
+          className="hidden"
+        />
         <p className="text-sm font-bold text-[#0F172A]">
           Aún no hay obligaciones cargadas en tu perfil
         </p>
         <p className="mt-1 text-xs text-slate-500">
-          Puedes agregar tus obligaciones manualmente aquí o importar un informe
-          previo (.docx) desde la Estación 01.
+          Importa directamente un informe previo o contrato (.docx o .pdf), o
+          crea tu primera obligación manualmente.
         </p>
+
+        {importDocFeedback && (
+          <p className="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+            {importDocFeedback}
+          </p>
+        )}
+
         <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+          <Button
+            type="button"
+            disabled={isImportingDoc}
+            onClick={() => docImportInputRef.current?.click()}
+            className="rounded-xl bg-violet-600 text-xs text-white hover:bg-violet-700"
+          >
+            {isImportingDoc ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Upload className="h-3.5 w-3.5" />
+            )}
+            {isImportingDoc
+              ? "Analizando documento..."
+              : "Subir .docx o .pdf aquí"}
+          </Button>
           <Button
             type="button"
             onClick={() => void handleAddObligation()}

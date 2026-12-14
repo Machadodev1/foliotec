@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
-import { parseDocxBuffer } from "@/lib/docx/parseDocx";
+import { parseImportedDocument } from "@/lib/docx/parseImportDocument";
 import {
-  ALLOWED_DOCX_MIME_TYPES,
+  ALLOWED_IMPORT_DOCUMENT_EXTENSIONS,
+  ALLOWED_IMPORT_DOCUMENT_MIME_TYPES,
   MAX_DOCX_SIZE_BYTES,
   validateUploadedFile,
 } from "@/lib/validators/informeSchema";
@@ -15,39 +16,30 @@ export async function POST(request: Request) {
 
     if (!(file instanceof File)) {
       return NextResponse.json(
-        { error: "Adjunta un archivo .docx válido." },
+        { error: "Adjunta un archivo .docx, .pdf, .txt o .md válido." },
         { status: 400 }
       );
     }
 
     const fileCheck = validateUploadedFile(file, {
-      allowedMimes: ALLOWED_DOCX_MIME_TYPES,
-      allowedExtensions: [".docx"],
+      allowedMimes: ALLOWED_IMPORT_DOCUMENT_MIME_TYPES,
+      allowedExtensions: ALLOWED_IMPORT_DOCUMENT_EXTENSIONS,
       maxBytes: MAX_DOCX_SIZE_BYTES,
-      label: "documento .docx",
+      label: "documento contractual",
     });
 
     if (!fileCheck.valid) {
       return NextResponse.json({ error: fileCheck.error }, { status: 400 });
     }
 
-    const buffer = Buffer.from(await file.arrayBuffer());
-    const parsed = parseDocxBuffer(buffer);
-    const referenceActionsCount = Object.keys(
-      parsed.referenceActions ?? {}
-    ).length;
-
-    return NextResponse.json({
-      parsed,
-      extractedCount: parsed.obligations.length,
-      referenceActionsCount,
-    });
+    const result = await parseImportedDocument(file);
+    return NextResponse.json(result);
   } catch (error) {
-    console.error("[/api/parse-docx] Error procesando .docx:", error);
+    console.error("[/api/parse-docx] Error procesando documento:", error);
     return NextResponse.json(
       {
         error:
-          "No se pudo leer el archivo .docx. Verifica que no esté corrupto o protegido con contraseña.",
+          "No se pudo leer el documento. Verifica que no esté corrupto o protegido con contraseña.",
       },
       { status: 422 }
     );

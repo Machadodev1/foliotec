@@ -165,7 +165,7 @@ export function ImportReportCard({
           <input
             ref={fileInputRef}
             type="file"
-            accept=".docx,.pdf"
+            accept=".docx,.pdf,.txt,.md"
             onChange={handleFileChange}
             className="hidden"
           />
